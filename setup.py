@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Installs Mobly WiFi Module."""
+"""Installs the Mobly Wi-Fi module."""
 
 import setuptools
 
