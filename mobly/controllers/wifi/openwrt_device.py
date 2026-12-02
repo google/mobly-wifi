@@ -790,7 +790,12 @@ class OpenWrtDevice:
         removed.
       band_type: The band on which to stop packet capture.
     """
-    self._get_or_init_sniffer_manager().stop_capture(
+    if self._sniffer_manager is None:
+      self.log.debug(
+          'Sniffer manager is not initialized; no packet capture to stop.'
+      )
+      return
+    self._sniffer_manager.stop_capture(
         current_test_info=current_test_info, band_type=band_type
     )
 
