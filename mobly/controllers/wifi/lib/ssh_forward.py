@@ -15,19 +15,40 @@
 """Robust port forwarding over paramiko.
 
 Modified version of zmq.ssh.forward.py to handle abrupt socket closures (e.g.,
-gRPC server restarts) without raising "Bad file descriptor" or "Socket
-closed"exceptions.
+gRPC server restarts) without raising "Bad file descriptor" or "Socket closed"
+exceptions, and without calling `select.select()` on Paramiko channels.
 """
 
 from __future__ import annotations
 
-import select
+import contextlib
 import socket
 import socketserver
+import threading
 from typing import cast
 
 from mobly import logger as mobly_logger
 import paramiko
+
+# Maximum bytes read per recv() call. 4 KiB matches a standard memory page and
+# avoids splitting >1 KiB framed packets across multiple SSH channel messages.
+_BUFFER_SIZE = 4096
+
+# Timeout in seconds for blocking socket and channel I/O so relay loops wake up
+# periodically to check SSH transport health and teardown signals.
+_IO_TIMEOUT_SEC = 1.0
+
+# Maximum time in seconds to wait for the peer relay thread to exit after
+# signaling teardown (exceeds _IO_TIMEOUT_SEC so a blocked recv() can exit).
+_RELAY_JOIN_TIMEOUT_SEC = 5.0
+
+# Expected socket, stream, and SSH errors during tunnel setup, relay, and
+# teardown.
+_TUNNEL_ERRORS = (
+    OSError,
+    EOFError,
+    paramiko.SSHException,
+)
 
 
 class ForwardServer(socketserver.ThreadingTCPServer):
@@ -66,7 +87,9 @@ class ForwardServer(socketserver.ThreadingTCPServer):
 class Handler(socketserver.BaseRequestHandler):
   """Handles a single forwarded connection.
 
-  Modified to be defensive against race conditions during server restarts.
+  Uses dedicated blocking relay loops per direction instead of `select.select`
+  so Paramiko's `Channel.fileno()` is never called and its racy `PosixPipe` is
+  never created.
   """
 
   ssh_transport: paramiko.Transport
@@ -76,6 +99,7 @@ class Handler(socketserver.BaseRequestHandler):
   logger: mobly_logger.PrefixLoggerAdapter
 
   def setup(self) -> None:
+    """Configures a per-port prefix logger for this forwarded connection."""
     self.logger = mobly_logger.PrefixLoggerAdapter(
         self.logger,
         {
@@ -85,14 +109,53 @@ class Handler(socketserver.BaseRequestHandler):
         },
     )
 
-  def handle(self) -> None:
+  def _unblock_tunnel(
+      self, chan: paramiko.Channel, stop_event: threading.Event
+  ) -> None:
+    """Signals teardown and interrupts blocking I/O on both endpoints."""
+    stop_event.set()
+    with contextlib.suppress(OSError):
+      self.request.shutdown(socket.SHUT_RDWR)
+    with contextlib.suppress(*_TUNNEL_ERRORS):
+      chan.close()
+
+  def _relay(
+      self,
+      src: socket.socket | paramiko.Channel,
+      dst: socket.socket | paramiko.Channel,
+      direction: str,
+      stop_event: threading.Event,
+      chan: paramiko.Channel,
+  ) -> None:
+    """Forwards bytes from `src` to `dst` until EOF, error, or teardown."""
     try:
+      while not stop_event.is_set():
+        if not self.ssh_transport.is_active():
+          self.logger.debug('SSH Transport is inactive, closing tunnel.')
+          break
+        try:
+          data = src.recv(_BUFFER_SIZE)
+        except TimeoutError:
+          continue
+        if not data or stop_event.is_set():
+          break
+        dst.sendall(data)
+    except _TUNNEL_ERRORS as e:
+      if not stop_event.is_set():
+        self.logger.debug('%s relay failed: %r', direction, e)
+    finally:
+      self._unblock_tunnel(chan, stop_event)
+
+  def handle(self) -> None:
+    """Opens the remote SSH channel and relays traffic bidirectionally."""
+    try:
+      client_addr = self.request.getpeername()
       chan = self.ssh_transport.open_channel(
           'direct-tcpip',
           (self.chain_host, self.chain_port),
-          self.request.getpeername(),
+          client_addr,
       )
-    except Exception as e:  # pylint: disable=broad-except
+    except _TUNNEL_ERRORS as e:
       self.logger.debug(
           'Incoming request to %s:%d failed: %r',
           self.chain_host,
@@ -109,64 +172,42 @@ class Handler(socketserver.BaseRequestHandler):
       )
       return
 
-    self.logger.debug(
-        'Connected! Tunnel open %r -> %r -> %r',
-        self.request.getpeername(),
-        chan.getpeername(),
-        (self.chain_host, self.chain_port),
-    )
-
     try:
-      # Set small timeouts to ensure we don't block indefinitely
-      # if the transport is severed.
-      self.request.settimeout(1.0)
-      chan.settimeout(1.0)
+      self.logger.debug(
+          'Connected! Tunnel open %r -> %r -> %r',
+          client_addr,
+          chan.getpeername(),
+          (self.chain_host, self.chain_port),
+      )
+      # Set small timeouts so relay threads do not block indefinitely if the
+      # transport is severed without closing the peer endpoint.
+      self.request.settimeout(_IO_TIMEOUT_SEC)
+      chan.settimeout(_IO_TIMEOUT_SEC)
 
-      while True:
-        try:
-          # select() with a timeout allows periodic health checks
-          r, _, _ = select.select([self.request, chan], [], [], 1.0)
-        except (select.error, socket.error) as e:
-          # Catch 'Bad file descriptor' (9) if a socket is closed mid-loop
-          self.logger.debug('Select error: %r', e)
-          break
-
-        if self.request in r:
-          try:
-            data = self.request.recv(1024)
-            if not data:
-              break
-            chan.sendall(data)
-          except Exception as e:  # pylint: disable=broad-except
-            self.logger.debug('Local -> Remote send failed: %r', e)
-            break
-
-        if chan in r:
-          try:
-            data = chan.recv(1024)
-            if not data:
-              break
-            self.request.sendall(data)
-          except Exception as e:  # pylint: disable=broad-except
-            self.logger.debug('Remote -> Local send failed: %r', e)
-            break
-
-        # Verify the main SSH connection is still active
-        if not self.ssh_transport.is_active():
-          self.logger.debug('SSH Transport is inactive, closing tunnel.')
-          break
-    except Exception as e:  # pylint: disable=broad-except
+      stop_event = threading.Event()
+      remote_to_local = threading.Thread(
+          target=self._relay,
+          args=(chan, self.request, 'Remote -> Local', stop_event, chan),
+          name=f'SSHForward|{self.chain_port}',
+          daemon=True,
+      )
+      remote_to_local.start()
+      try:
+        self._relay(self.request, chan, 'Local -> Remote', stop_event, chan)
+      finally:
+        remote_to_local.join(timeout=_RELAY_JOIN_TIMEOUT_SEC)
+        if remote_to_local.is_alive():
+          self.logger.debug(
+              'Peer relay thread did not exit within %.1fs.',
+              _RELAY_JOIN_TIMEOUT_SEC,
+          )
+    except _TUNNEL_ERRORS as e:
       self.logger.debug('General tunnel loop error: %r', e)
     finally:
-      # Cleanup resources individually to ensure one failure
-      # doesn't prevent the other from closing.
-      if chan is not None:
-        try:
-          chan.close()
-        except Exception:  # pylint: disable=broad-except
-          pass
-      try:
+      # Cleanup resources individually to ensure one failure doesn't prevent
+      # the other from closing.
+      with contextlib.suppress(*_TUNNEL_ERRORS):
+        chan.close()
+      with contextlib.suppress(OSError):
         self.request.close()
-      except Exception:  # pylint: disable=broad-except
-        pass
       self.logger.debug('Tunnel closed')
