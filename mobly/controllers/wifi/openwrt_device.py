@@ -26,7 +26,7 @@ import pathlib
 import tempfile
 import time
 import traceback
-from typing import Any
+from typing import Any, TypeVar
 
 from mobly import logger as mobly_logger
 from mobly import runtime_test_info
@@ -85,13 +85,24 @@ def create(configs: list[dict[str, Any]]) -> list[OpenWrtDevice]:
   return devices
 
 
+_OpenWrtDeviceT = TypeVar('_OpenWrtDeviceT', bound='OpenWrtDevice')
+
+
+def _teardown_single_device(device: OpenWrtDevice) -> None:
+  """Tears down a single OpenWrt device instance."""
+  try:
+    device.teardown()
+  except Exception:  # pylint: disable=broad-except
+    logging.exception('Failed to clean up properly.')
+
+
 def destroy(devices: Sequence[OpenWrtDevice]) -> None:
   """Closes all created OpenWrt device instances."""
-  for device in devices:
-    try:
-      device.teardown()
-    except Exception:  # pylint: disable=broad-except
-      logging.exception('Failed to clean up properly.')
+  utils.concurrent_exec(
+      _teardown_single_device,
+      [[device] for device in devices],
+      raise_on_exception=False,
+  )
 
 
 def get_info(devices: Sequence[OpenWrtDevice]) -> Sequence[Mapping[str, Any]]:
@@ -106,27 +117,42 @@ def get_info(devices: Sequence[OpenWrtDevice]) -> Sequence[Mapping[str, Any]]:
   return [d.device_info.to_dict() for d in devices]
 
 
-def _initialize_devices(
-    devices: Sequence[OpenWrtDevice],
-) -> list[OpenWrtDevice]:
+def _initialize_single_device(
+    device: OpenWrtDevice,
+    initialized_flags: list[bool],
+    index: int,
+) -> None:
+  """Initializes a single OpenWrtDevice object."""
+  try:
+    device.initialize()
+    initialized_flags[index] = True
+  except Exception:  # pylint: disable=broad-except
+    device.log.exception(
+        'Failed to initialize AP device %s, ignoring it.', device
+    )
+
+
+def initialize_devices(
+    devices: Sequence[_OpenWrtDeviceT],
+) -> list[_OpenWrtDeviceT]:
   """Registers basic long running services on multiple OpenWrtDevice objects.
 
   Args:
-    devices: A list of OpenWrtDevice objects.
+    devices: A sequence of OpenWrtDevice objects.
 
   Returns:
-    A list of initialized device objects.
+    A list of initialized device objects in the same order as `devices`.
   """
-  initialized_devices = []
-  for device in devices:
-    try:
-      device.initialize()
-      initialized_devices.append(device)
-    except Exception:  # pylint: disable=broad-except
-      device.log.exception(
-          'Failed to initialize AP device %s, ignoring it.', device
-      )
-  return initialized_devices
+  initialized_flags = [False] * len(devices)
+  utils.concurrent_exec(
+      _initialize_single_device,
+      [[device, initialized_flags, i] for i, device in enumerate(devices)],
+      raise_on_exception=False,
+  )
+  return [device for i, device in enumerate(devices) if initialized_flags[i]]
+
+
+_initialize_devices = initialize_devices
 
 
 IpInterface = wifi_utils.IpInterface
