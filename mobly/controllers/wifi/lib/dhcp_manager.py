@@ -99,6 +99,9 @@ class DhcpConfig:
 
 
 _SUBNET_ID_MAX_COUNT = 256
+# Reserve subnets 0-9 (192.168.0.x through 192.168.9.x) to prevent collisions
+# with OpenWrt system management bridges (such as br-lan at 192.168.1.1).
+_RESERVED_SUBNET_IDS = frozenset(range(10))
 
 
 class _SubnetIdGenerator:
@@ -109,7 +112,7 @@ class _SubnetIdGenerator:
   _lock: threading.Lock
 
   def __init__(self):
-    self._busy_ids = set()
+    self._busy_ids = set(_RESERVED_SUBNET_IDS)
     self._counter = 0
     self._lock = threading.Lock()
 
@@ -125,19 +128,20 @@ class _SubnetIdGenerator:
 
     raise RuntimeError(
         'Cannot find a free subnet ID because all'
-        f' {_SUBNET_ID_MAX_COUNT} IDs are in use.'
+        f' {_SUBNET_ID_MAX_COUNT - len(_RESERVED_SUBNET_IDS)} available IDs'
+        ' are in use.'
     )
 
   def release(self, subnet_id: int) -> None:
     """Releases a subnet ID so it can be used by other subnets.
 
-    This is a no-op if the provided ID is not in use.
+    This is a no-op if the provided ID is not in use or is reserved.
 
     Args:
       subnet_id: The subnet ID to release.
     """
     with self._lock:
-      if subnet_id in self._busy_ids:
+      if subnet_id in self._busy_ids and subnet_id not in _RESERVED_SUBNET_IDS:
         self._busy_ids.remove(subnet_id)  # pyrefly: ignore[missing-attribute]
 
 
